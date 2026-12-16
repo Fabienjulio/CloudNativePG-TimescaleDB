@@ -1,0 +1,51 @@
+# CloudNativePG Image Volume mode: keeps the upstream CNPG PostgreSQL image untouched
+# and mounts TimescaleDB (TSL) + Toolkit as a read-only OCI volume.
+#
+# Requirements:
+#   - PostgreSQL 18+ (extension_control_path GUC)
+#   - CloudNativePG 1.29+
+#   - Kubernetes 1.35+ (or 1.33/1.34 with the ImageVolume feature gate enabled)
+#   - containerd 2.1+ (2.2+ recommended) or CRI-O 1.31+
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: timescaledb-imagevol-cluster
+  namespace: monitoring
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:18-minimal-trixie
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+  storage:
+    size: 10Gi
+
+  postgresql:
+    shared_preload_libraries:
+      - timescaledb
+    parameters:
+      shared_buffers: "512MB"
+      effective_cache_size: "1536MB"
+      maintenance_work_mem: "256MB"
+      work_mem: "16MB"
+      max_locks_per_transaction: "128"
+      timescaledb.max_background_workers: "4"
+      timescaledb.telemetry_level: "off"
+    extensions:
+      - name: timescaledb
+        image:
+          reference: ghcr.io/fabienjulio/cloudnativepg-timescaledb-ext:18-trixie
+
+  bootstrap:
+    initdb:
+      database: app
+      owner: app
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+        - CREATE EXTENSION IF NOT EXISTS timescaledb_toolkit CASCADE;

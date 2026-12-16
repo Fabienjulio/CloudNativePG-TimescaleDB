@@ -1,0 +1,18 @@
+# Declarative Database resource (requires CloudNativePG 1.26+).
+# Use this instead of postInitApplicationSQL when managing additional databases
+# or reconciling extensions declaratively across the cluster lifecycle.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: timescaledb-metrics-db
+  namespace: monitoring
+spec:
+  name: metrics
+  owner: app
+  cluster:
+    name: timescaledb-cluster
+  extensions:
+    - name: timescaledb
+      ensure: present
+    - name: timescaledb_toolkit
+      ensure: present

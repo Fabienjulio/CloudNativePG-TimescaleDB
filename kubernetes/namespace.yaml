@@ -3,5 +3,4 @@ kind: Namespace
 metadata:
   name: monitoring
   labels:
-    name: monitoring
-    app: timescaledb-cluster
+    app.kubernetes.io/part-of: timescaledb-cluster
