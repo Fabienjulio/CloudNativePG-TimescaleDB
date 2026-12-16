@@ -1,4 +1,4 @@
-name: Build and Publish Release
+name: Build, Verify, and Publish
 
 on:
   push:
@@ -6,36 +6,82 @@ on:
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "scripts/**"
       - ".github/workflows/docker-publish.yml"
   pull_request:
     branches: ["main"]
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "scripts/**"
       - ".github/workflows/docker-publish.yml"
   schedule:
-    # Weekly build every Monday at 03:00 UTC for both PG 17 and PG 18
-    - cron: "0 3 * * 1"
+    # Twice weekly (Mon & Thu 04:00 UTC) to pick up upstream PostgreSQL and TimescaleDB security updates.
+    - cron: "0 4 * * 1,4"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-push:
-    name: Build PG ${{ matrix.pg_major }} (${{ matrix.os_codename }})
-    runs-on: ubuntu-latest
+  build-operand:
+    name: Operand PG ${{ matrix.pg_major }} (${{ matrix.pg_flavor }} / ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
+      security-events: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - pg_major: "17"
+            pg_flavor: "standard"
             os_codename: "bookworm"
+            arch: "amd64"
+            runner: "ubuntu-latest"
+          - pg_major: "17"
+            pg_flavor: "standard"
+            os_codename: "bookworm"
+            arch: "arm64"
+            runner: "ubuntu-24.04-arm"
+          - pg_major: "17"
+            pg_flavor: "minimal"
+            os_codename: "bookworm"
+            arch: "amd64"
+            runner: "ubuntu-latest"
+          - pg_major: "17"
+            pg_flavor: "minimal"
+            os_codename: "bookworm"
+            arch: "arm64"
+            runner: "ubuntu-24.04-arm"
           - pg_major: "18"
+            pg_flavor: "standard"
             os_codename: "trixie"
+            arch: "amd64"
+            runner: "ubuntu-latest"
+          - pg_major: "18"
+            pg_flavor: "standard"
+            os_codename: "trixie"
+            arch: "arm64"
+            runner: "ubuntu-24.04-arm"
+          - pg_major: "18"
+            pg_flavor: "minimal"
+            os_codename: "trixie"
+            arch: "amd64"
+            runner: "ubuntu-latest"
+          - pg_major: "18"
+            pg_flavor: "minimal"
+            os_codename: "trixie"
+            arch: "arm64"
+            runner: "ubuntu-24.04-arm"
 
     steps:
       - name: Checkout repository
@@ -48,63 +94,63 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: operand
+          platforms: linux/${{ matrix.arch }}
           load: true
           push: false
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
+            PG_FLAVOR=${{ matrix.pg_flavor }}
             OS_CODENAME=${{ matrix.os_codename }}
-          tags: local/cloudnativepg-timescaledb:pg${{ matrix.pg_major }}
-          cache-from: type=gha,scope=pg${{ matrix.pg_major }}
-          cache-to: type=gha,mode=max,scope=pg${{ matrix.pg_major }}
+          tags: local/cnpg-tsdb:test
+          cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.arch }}
+          cache-to: |
+            type=local,dest=/tmp/buildx-cache,mode=max
+            type=gha,mode=max,scope=operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.arch }}
 
-      - name: Extract versions and compute image tags
-        id: version
+      - name: Detect PostgreSQL and extension versions
+        id: versions
         run: |
           set -euo pipefail
-          IMAGE_REPO=$(echo "${{ env.REGISTRY }}/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          LOCAL_IMAGE="local/cloudnativepg-timescaledb:pg${{ matrix.pg_major }}"
+          IMAGE_REPO="$(echo "${{ env.REGISTRY }}/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          PG_FULL="$(docker run --rm local/cnpg-tsdb:test postgres --version | awk '{print $3}' | grep -oE '^[0-9]+\.[0-9]+')"
+          TS_VER="$(docker run --rm local/cnpg-tsdb:test awk -F"'" '/^default_version/ {print $2; exit}' "/usr/share/postgresql/${{ matrix.pg_major }}/extension/timescaledb.control")"
+          TK_VER="$(docker run --rm local/cnpg-tsdb:test awk -F"'" '/^default_version/ {print $2; exit}' "/usr/share/postgresql/${{ matrix.pg_major }}/extension/timescaledb_toolkit.control")"
 
-          # Extract exact PostgreSQL major.minor version (e.g., 17.12 or 18.1)
-          PG_FULL_VERSION=$(docker run --rm "$LOCAL_IMAGE" postgres --version | awk '{print $3}' | grep -oE '^[0-9]+\.[0-9]+')
-          if [ -z "$PG_FULL_VERSION" ]; then
-            echo "Error: Failed to detect PostgreSQL major.minor version" >&2
+          if [ -z "$PG_FULL" ] || [ -z "$TS_VER" ] || [ -z "$TK_VER" ]; then
+            echo "Failed to detect versions (pg=${PG_FULL}, ts=${TS_VER}, toolkit=${TK_VER})" >&2
             exit 1
           fi
 
-          # Extract installed TimescaleDB extension version from timescaledb.control
-          TS_EXT_VERSION=$(docker run --rm "$LOCAL_IMAGE" awk -F"'" '/^default_version/ {print $2}' "/usr/share/postgresql/${{ matrix.pg_major }}/extension/timescaledb.control")
+          {
+            echo "image_repo=${IMAGE_REPO}"
+            echo "pg_full=${PG_FULL}"
+            echo "ts_version=${TS_VER}"
+            echo "toolkit_version=${TK_VER}"
+          } >> "$GITHUB_OUTPUT"
 
-          # Generate UTC timestamp (YYYYMMDDHH)
-          BUILD_DATE=$(date -u +'%Y%m%d%H')
+          echo "Detected PostgreSQL=${PG_FULL}, TimescaleDB=${TS_VER}, Toolkit=${TK_VER}"
 
-          TAGS="${IMAGE_REPO}:pg${{ matrix.pg_major }},${IMAGE_REPO}:pg${{ matrix.pg_major }}-latest,${IMAGE_REPO}:pg${PG_FULL_VERSION},${IMAGE_REPO}:pg${PG_FULL_VERSION}-${BUILD_DATE}"
+      - name: Smoke test operand image
+        run: ./scripts/smoke-test.sh local/cnpg-tsdb:test "${{ matrix.pg_major }}"
 
-          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
-          echo "pg_full_version=${PG_FULL_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "ts_version=${TS_EXT_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local/cnpg-tsdb:test
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
 
-          echo "Detected PostgreSQL version: ${PG_FULL_VERSION}"
-          echo "Detected TimescaleDB version: ${TS_EXT_VERSION}"
-          echo "Computed tags: ${TAGS}"
+      - name: Upload Trivy SARIF to GitHub Security
+        if: github.event_name != 'pull_request' && matrix.arch == 'amd64'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.arch }}
 
-      - name: Smoke test TimescaleDB and Toolkit extensions
-        run: |
-          set -euo pipefail
-          LOCAL_IMAGE="local/cloudnativepg-timescaledb:pg${{ matrix.pg_major }}"
-          docker run --rm -e "PG_MAJOR=${{ matrix.pg_major }}" "$LOCAL_IMAGE" sh -euxc '
-            export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
-            mkdir -p /tmp/pgdata /tmp/pgrun
-            initdb -D /tmp/pgdata -U postgres --no-instructions
-            pg_ctl -D /tmp/pgdata -o "-c shared_preload_libraries=timescaledb -c listen_addresses= -c unix_socket_directories=/tmp/pgrun" -w start
-            psql -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION timescaledb CASCADE;"
-            psql -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION timescaledb_toolkit CASCADE;"
-            psql -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE TABLE ts_smoke (time TIMESTAMPTZ NOT NULL, val DOUBLE PRECISION); SELECT create_hypertable('\''ts_smoke'\'', by_range('\''time'\'')); INSERT INTO ts_smoke VALUES (NOW(), 1.0);"
-            pg_ctl -D /tmp/pgdata -m fast -w stop
-          '
-
-      - name: Log in to Container Registry
+      - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
@@ -112,38 +158,456 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract OCI metadata labels
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ steps.version.outputs.image_repo }}
-          labels: |
-            org.opencontainers.image.version=pg${{ steps.version.outputs.pg_full_version }}-ts${{ steps.version.outputs.ts_version }}
-
-      - name: Push verified image to GHCR
+      - name: Push verified architecture image by digest
         if: github.event_name != 'pull_request'
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          target: operand
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
+            PG_FLAVOR=${{ matrix.pg_flavor }}
             OS_CODENAME=${{ matrix.os_codename }}
-          tags: ${{ steps.version.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=pg${{ matrix.pg_major }}
+          outputs: type=image,name=${{ steps.versions.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          cache-from: type=local,src=/tmp/buildx-cache
 
-      - name: Write Job Summary
+      - name: Save architecture digest metadata
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/meta"
+          cat > "${{ runner.temp }}/meta/meta-${{ matrix.arch }}.env" <<EOF
+          DIGEST=${{ steps.push.outputs.digest }}
+          PG_FULL=${{ steps.versions.outputs.pg_full }}
+          TS_VER=${{ steps.versions.outputs.ts_version }}
+          TK_VER=${{ steps.versions.outputs.toolkit_version }}
+          EOF
+
+      - name: Upload architecture digest metadata
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.os_codename }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/meta/meta-${{ matrix.arch }}.env
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-operand:
+    name: Publish Multi-Arch PG ${{ matrix.pg_major }} (${{ matrix.pg_flavor }})
+    needs: build-operand
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_major: "17"
+            pg_flavor: "standard"
+            os_codename: "bookworm"
+          - pg_major: "17"
+            pg_flavor: "minimal"
+            os_codename: "bookworm"
+          - pg_major: "18"
+            pg_flavor: "standard"
+            os_codename: "trixie"
+          - pg_major: "18"
+            pg_flavor: "minimal"
+            os_codename: "trixie"
+
+    steps:
+      - name: Download architecture metadata
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/meta
+          pattern: operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.os_codename }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        id: merge
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="$(echo "${{ env.REGISTRY }}/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          BUILD_DATE="$(date -u +'%Y%m%d%H')"
+
+          # shellcheck disable=SC1091
+          source "${{ runner.temp }}/meta/meta-amd64.env"
+          DIGEST_AMD64="$DIGEST"
+          AMD64_PG="$PG_FULL"
+          AMD64_TS="$TS_VER"
+          AMD64_TK="$TK_VER"
+
+          # shellcheck disable=SC1091
+          source "${{ runner.temp }}/meta/meta-arm64.env"
+          DIGEST_ARM64="$DIGEST"
+
+          if [ "$AMD64_PG" != "$PG_FULL" ] || [ "$AMD64_TS" != "$TS_VER" ]; then
+            echo "::warning::Version skew between amd64 (${AMD64_PG}/ts${AMD64_TS}) and arm64 (${PG_FULL}/ts${TS_VER})"
+          fi
+
+          PG_MAJOR="${{ matrix.pg_major }}"
+          FLAVOR="${{ matrix.pg_flavor }}"
+          OS="${{ matrix.os_codename }}"
+
+          # CNPG-native SemVer tags (work directly with spec.imageName without ImageCatalog).
+          PRIMARY_TAG="${AMD64_PG}-ts${AMD64_TS}-${FLAVOR}-${OS}"
+          TAGS=(
+            "${PRIMARY_TAG}"
+            "${PRIMARY_TAG}-${BUILD_DATE}"
+            "${AMD64_PG}-${FLAVOR}-${OS}"
+            "${PG_MAJOR}-${FLAVOR}-${OS}"
+          )
+
+          # Default flavor aliases + legacy pgXX tags kept for backwards compatibility.
+          if [ "$FLAVOR" = "standard" ]; then
+            TAGS+=(
+              "${PG_MAJOR}"
+              "${AMD64_PG}"
+              "pg${PG_MAJOR}"
+              "pg${PG_MAJOR}-latest"
+              "pg${AMD64_PG}"
+            )
+          fi
+
+          TAG_ARGS=()
+          for tag in "${TAGS[@]}"; do
+            TAG_ARGS+=(-t "${IMAGE_REPO}:${tag}")
+          done
+
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            --annotation "index:org.opencontainers.image.version=${AMD64_PG}-ts${AMD64_TS}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "index:org.opencontainers.image.licenses=Apache-2.0 AND LicenseRef-Timescale-TSL" \
+            "${IMAGE_REPO}@${DIGEST_AMD64}" \
+            "${IMAGE_REPO}@${DIGEST_ARM64}"
+
+          MULTIARCH_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REPO}:${PRIMARY_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+
+          {
+            echo "image_repo=${IMAGE_REPO}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "digest=${MULTIARCH_DIGEST}"
+            echo "pg_full=${AMD64_PG}"
+            echo "ts_version=${AMD64_TS}"
+            echo "toolkit_version=${AMD64_TK}"
+          } >> "$GITHUB_OUTPUT"
+
+          mkdir -p "${{ runner.temp }}/catalog-entry"
+          cat > "${{ runner.temp }}/catalog-entry/${FLAVOR}-pg${PG_MAJOR}.env" <<EOF
+          IMAGE_REF=${IMAGE_REPO}:${PRIMARY_TAG}@${MULTIARCH_DIGEST}
+          PG_MAJOR=${PG_MAJOR}
+          PG_FULL=${AMD64_PG}
+          TS_VER=${AMD64_TS}
+          TK_VER=${AMD64_TK}
+          EOF
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign multi-arch manifest with Cosign (keyless OIDC)
+        run: cosign sign --yes "${{ steps.merge.outputs.image_repo }}@${{ steps.merge.outputs.digest }}"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.merge.outputs.image_repo }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+      - name: Upload catalog entry
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-entry-${{ matrix.pg_flavor }}-pg${{ matrix.pg_major }}
+          path: ${{ runner.temp }}/catalog-entry/${{ matrix.pg_flavor }}-pg${{ matrix.pg_major }}.env
+          if-no-files-found: error
+          retention-days: 1
+
+  build-extension:
+    name: Extension Volume PG ${{ matrix.pg_major }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_major: "18"
+            os_codename: "trixie"
+            arch: "amd64"
+            runner: "ubuntu-latest"
+          - pg_major: "18"
+            os_codename: "trixie"
+            arch: "arm64"
+            runner: "ubuntu-24.04-arm"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build FROM scratch extension volume locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: extension
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+            PG_FLAVOR=minimal
+            OS_CODENAME=${{ matrix.os_codename }}
+          tags: local/cnpg-tsdb-ext:test
+          cache-from: type=gha,scope=ext-pg${{ matrix.pg_major }}-${{ matrix.arch }}
+          cache-to: |
+            type=local,dest=/tmp/buildx-ext-cache,mode=max
+            type=gha,mode=max,scope=ext-pg${{ matrix.pg_major }}-${{ matrix.arch }}
+
+      - name: Detect extension versions from scratch image
+        id: versions
+        run: |
+          set -euo pipefail
+          EXT_REPO="$(echo "${{ env.REGISTRY }}/${{ github.repository }}-ext" | tr '[:upper:]' '[:lower:]')"
+          cid="$(docker create local/cnpg-tsdb-ext:test /noop)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+
+          TS_VER="$(docker export "$cid" | tar -xO share/extension/timescaledb.control | awk -F"'" '/^default_version/ {print $2; exit}')"
+          TK_VER="$(docker export "$cid" | tar -xO share/extension/timescaledb_toolkit.control | awk -F"'" '/^default_version/ {print $2; exit}')"
+
+          if [ -z "$TS_VER" ] || [ -z "$TK_VER" ]; then
+            echo "Failed to read control files from extension image" >&2
+            exit 1
+          fi
+
+          {
+            echo "ext_repo=${EXT_REPO}"
+            echo "ts_version=${TS_VER}"
+            echo "toolkit_version=${TK_VER}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test extension volume mounted into unmodified PG 18
+        run: ./scripts/smoke-test-extension.sh local/cnpg-tsdb-ext:test "${{ matrix.pg_major }}" "${{ matrix.os_codename }}"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push extension volume architecture image by digest
+        if: github.event_name != 'pull_request'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: extension
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+            PG_FLAVOR=minimal
+            OS_CODENAME=${{ matrix.os_codename }}
+          outputs: type=image,name=${{ steps.versions.outputs.ext_repo }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          cache-from: type=local,src=/tmp/buildx-ext-cache
+
+      - name: Save extension digest metadata
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/ext-meta"
+          cat > "${{ runner.temp }}/ext-meta/meta-${{ matrix.arch }}.env" <<EOF
+          DIGEST=${{ steps.push.outputs.digest }}
+          TS_VER=${{ steps.versions.outputs.ts_version }}
+          TK_VER=${{ steps.versions.outputs.toolkit_version }}
+          EOF
+
+      - name: Upload extension digest metadata
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext-pg${{ matrix.pg_major }}-${{ matrix.os_codename }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ext-meta/meta-${{ matrix.arch }}.env
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-extension:
+    name: Publish Multi-Arch Extension Volume (PG 18)
+    needs: build-extension
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download extension metadata
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/ext-meta
+          pattern: ext-pg18-trixie-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch extension volume manifest
+        id: merge
+        run: |
+          set -euo pipefail
+          EXT_REPO="$(echo "${{ env.REGISTRY }}/${{ github.repository }}-ext" | tr '[:upper:]' '[:lower:]')"
+          BUILD_DATE="$(date -u +'%Y%m%d%H')"
+
+          # shellcheck disable=SC1091
+          source "${{ runner.temp }}/ext-meta/meta-amd64.env"
+          DIGEST_AMD64="$DIGEST"
+          AMD64_TS="$TS_VER"
+          AMD64_TK="$TK_VER"
+
+          # shellcheck disable=SC1091
+          source "${{ runner.temp }}/ext-meta/meta-arm64.env"
+          DIGEST_ARM64="$DIGEST"
+
+          PRIMARY_TAG="${AMD64_TS}-18-trixie"
+          docker buildx imagetools create \
+            -t "${EXT_REPO}:${PRIMARY_TAG}" \
+            -t "${EXT_REPO}:${PRIMARY_TAG}-${BUILD_DATE}" \
+            -t "${EXT_REPO}:18-trixie" \
+            -t "${EXT_REPO}:18" \
+            --annotation "index:org.opencontainers.image.version=${AMD64_TS}-tk${AMD64_TK}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "index:org.opencontainers.image.licenses=Apache-2.0 AND LicenseRef-Timescale-TSL" \
+            "${EXT_REPO}@${DIGEST_AMD64}" \
+            "${EXT_REPO}@${DIGEST_ARM64}"
+
+          MULTIARCH_DIGEST="$(docker buildx imagetools inspect "${EXT_REPO}:${PRIMARY_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+
+          {
+            echo "ext_repo=${EXT_REPO}"
+            echo "primary_tag=${PRIMARY_TAG}"
+            echo "digest=${MULTIARCH_DIGEST}"
+            echo "ts_version=${AMD64_TS}"
+            echo "toolkit_version=${AMD64_TK}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign extension volume manifest with Cosign
+        run: cosign sign --yes "${{ steps.merge.outputs.ext_repo }}@${{ steps.merge.outputs.digest }}"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.merge.outputs.ext_repo }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+      - name: Write extension volume summary
         run: |
           {
-            echo "### CloudNativePG TimescaleDB Build Summary (PG ${{ matrix.pg_major }} / ${{ matrix.os_codename }})"
-            echo "- **Base Image:** \`ghcr.io/cloudnative-pg/postgresql:${{ matrix.pg_major }}-standard-${{ matrix.os_codename }}\`"
-            echo "- **PostgreSQL Version:** \`${{ steps.version.outputs.pg_full_version }}\`"
-            echo "- **TimescaleDB Version:** \`${{ steps.version.outputs.ts_version }}\`"
-            echo "- **Build Timestamp (UTC):** \`${{ steps.version.outputs.build_date }}\`"
-            echo "- **Tags:**"
-            echo "  - \`${{ steps.version.outputs.image_repo }}:pg${{ matrix.pg_major }}\`"
-            echo "  - \`${{ steps.version.outputs.image_repo }}:pg${{ matrix.pg_major }}-latest\`"
-            echo "  - \`${{ steps.version.outputs.image_repo }}:pg${{ steps.version.outputs.pg_full_version }}\`"
-            echo "  - \`${{ steps.version.outputs.image_repo }}:pg${{ steps.version.outputs.pg_full_version }}-${{ steps.version.outputs.build_date }}\`"
+            echo "### CNPG Image Volume Extension (PG 18 / trixie)"
+            echo "- **Image:** \`${{ steps.merge.outputs.ext_repo }}:${{ steps.merge.outputs.primary_tag }}@${{ steps.merge.outputs.digest }}\`"
+            echo "- **TimescaleDB:** \`${{ steps.merge.outputs.ts_version }}\` | **Toolkit:** \`${{ steps.merge.outputs.toolkit_version }}\`"
+            echo "- **Platforms:** \`linux/amd64\`, \`linux/arm64\` (Cosign + SLSA attested)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  generate-catalogs:
+    name: Generate Digest-Pinned ClusterImageCatalogs
+    needs: publish-operand
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download catalog entries
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/catalog-entries
+          pattern: catalog-entry-*
+          merge-multiple: true
+
+      - name: Render ClusterImageCatalog YAML manifests
+        run: |
+          set -euo pipefail
+          mkdir -p catalogs
+
+          for flavor in standard minimal; do
+            # shellcheck disable=SC1090
+            source "${{ runner.temp }}/catalog-entries/${flavor}-pg17.env"
+            IMG_17="$IMAGE_REF"
+            PG17_VER="$PG_FULL"
+            TS17_VER="$TS_VER"
+            TK17_VER="$TK_VER"
+
+            # shellcheck disable=SC1090
+            source "${{ runner.temp }}/catalog-entries/${flavor}-pg18.env"
+            IMG_18="$IMAGE_REF"
+            PG18_VER="$PG_FULL"
+            TS18_VER="$TS_VER"
+            TK18_VER="$TK_VER"
+
+            cat > "catalogs/clusterimagecatalog-${flavor}.yaml" <<EOF
+          # Auto-generated digest-pinned CloudNativePG ClusterImageCatalog (${flavor})
+          # PG 17: PostgreSQL ${PG17_VER}, TimescaleDB ${TS17_VER}, Toolkit ${TK17_VER}
+          # PG 18: PostgreSQL ${PG18_VER}, TimescaleDB ${TS18_VER}, Toolkit ${TK18_VER}
+          apiVersion: postgresql.cnpg.io/v1
+          kind: ClusterImageCatalog
+          metadata:
+            name: timescaledb-${flavor}
+          spec:
+            images:
+              - major: 17
+                image: ${IMG_17}
+              - major: 18
+                image: ${IMG_18}
+          EOF
+          done
+
+          {
+            echo "### Digest-Pinned \`ClusterImageCatalog\` Manifests"
+            for flavor in standard minimal; do
+              echo ""
+              echo "#### \`timescaledb-${flavor}\`"
+              echo '```yaml'
+              cat "catalogs/clusterimagecatalog-${flavor}.yaml"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ClusterImageCatalog manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnpg-cluster-image-catalogs
+          path: catalogs/*.yaml
+          retention-days: 30

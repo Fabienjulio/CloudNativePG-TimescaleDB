@@ -1,0 +1,283 @@
+name: E2E CloudNativePG Verification
+
+on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "Dockerfile"
+      - "kubernetes/**"
+      - "scripts/**"
+      - ".github/workflows/e2e-cnpg.yml"
+  schedule:
+    # Weekly verification against the latest CloudNativePG operator release.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: CNPG E2E (PG ${{ matrix.pg_major }} / ${{ matrix.os_codename }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_major: "17"
+            os_codename: "bookworm"
+          - pg_major: "18"
+            os_codename: "trixie"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local operand image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: operand
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+            PG_FLAVOR=standard
+            OS_CODENAME=${{ matrix.os_codename }}
+          tags: local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e
+          cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-standard-amd64
+
+      - name: Create kind cluster
+        run: kind create cluster --name cnpg-e2e --wait 120s
+
+      - name: Load built image into kind
+        run: kind load docker-image local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e --name cnpg-e2e
+
+      - name: Install latest stable CloudNativePG operator
+        run: |
+          set -euo pipefail
+          CNPG_TAG="$(curl -fsSL https://api.github.com/repos/cloudnative-pg/cloudnative-pg/releases/latest | jq -r '.tag_name')"
+          CNPG_VER="${CNPG_TAG#v}"
+          CNPG_MINOR="${CNPG_VER%.*}"
+          echo "Installing CloudNativePG ${CNPG_TAG}..."
+          kubectl apply --server-side -f \
+            "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-${CNPG_MINOR}/releases/cnpg-${CNPG_VER}.yaml"
+          kubectl rollout status deployment -n cnpg-system cnpg-controller-manager --timeout=180s
+
+      - name: Deploy 2-instance Cluster and declarative Database CRD
+        run: |
+          set -euo pipefail
+          kubectl apply -f - <<EOF
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: tsdb-e2e
+          ---
+          apiVersion: postgresql.cnpg.io/v1
+          kind: Cluster
+          metadata:
+            name: tsdb
+            namespace: tsdb-e2e
+          spec:
+            instances: 2
+            imageName: local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e
+            imagePullPolicy: IfNotPresent
+            storage:
+              size: 2Gi
+            postgresql:
+              shared_preload_libraries:
+                - timescaledb
+              parameters:
+                max_locks_per_transaction: "128"
+                timescaledb.max_background_workers: "4"
+                timescaledb.telemetry_level: "off"
+            bootstrap:
+              initdb:
+                database: app
+                owner: app
+          ---
+          apiVersion: postgresql.cnpg.io/v1
+          kind: Database
+          metadata:
+            name: tsdb-app
+            namespace: tsdb-e2e
+          spec:
+            name: app
+            owner: app
+            cluster:
+              name: tsdb
+            extensions:
+              - name: timescaledb
+                ensure: present
+              - name: timescaledb_toolkit
+                ensure: present
+          EOF
+
+          kubectl wait --for=condition=Ready cluster/tsdb -n tsdb-e2e --timeout=300s
+          kubectl wait --for=condition=Ready pod -l cnpg.io/cluster=tsdb -n tsdb-e2e --timeout=120s
+
+      - name: Verify TSL features, Toolkit, and streaming replication to replica
+        run: |
+          set -euo pipefail
+          PRIMARY="$(kubectl get pod -n tsdb-e2e -l cnpg.io/cluster=tsdb,cnpg.io/instanceRole=primary -o jsonpath='{.items[0].metadata.name}')"
+          REPLICA="$(kubectl get pod -n tsdb-e2e -l cnpg.io/cluster=tsdb,cnpg.io/instanceRole=replica -o jsonpath='{.items[0].metadata.name}')"
+
+          # Wait until the declarative Database CRD finishes reconciling both extensions.
+          for i in $(seq 1 30); do
+            ext_count="$(kubectl exec -n tsdb-e2e "$PRIMARY" -- psql -X -U postgres -d app -tAc \
+              "SELECT count(*) FROM pg_extension WHERE extname IN ('timescaledb', 'timescaledb_toolkit');")"
+            if [ "$ext_count" = "2" ]; then
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Declarative Database extensions did not reconcile in time (count=${ext_count})." >&2
+              kubectl describe database tsdb-app -n tsdb-e2e
+              exit 1
+            fi
+            sleep 3
+          done
+
+          kubectl exec -i -n tsdb-e2e "$PRIMARY" -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE sensor_metrics (
+            time TIMESTAMPTZ NOT NULL,
+            sensor_id TEXT NOT NULL,
+            reading DOUBLE PRECISION NOT NULL
+          );
+          SELECT create_hypertable('sensor_metrics', by_range('time'));
+
+          INSERT INTO sensor_metrics
+          SELECT now() - (i || ' minutes')::interval, 's-1', (i % 100)::double precision
+          FROM generate_series(1, 120) AS i;
+
+          ALTER TABLE sensor_metrics SET (
+            timescaledb.compress,
+            timescaledb.compress_segmentby = 'sensor_id'
+          );
+          SELECT compress_chunk(c) FROM show_chunks('sensor_metrics') AS c;
+
+          CREATE MATERIALIZED VIEW sensor_hourly
+          WITH (timescaledb.continuous) AS
+          SELECT time_bucket('1 hour', time) AS bucket, sensor_id, avg(reading) AS avg_reading
+          FROM sensor_metrics
+          GROUP BY bucket, sensor_id
+          WITH NO DATA;
+          CALL refresh_continuous_aggregate('sensor_hourly', NULL, NULL);
+
+          SELECT add_retention_policy('sensor_metrics', INTERVAL '30 days');
+          SELECT approx_percentile(0.95, percentile_agg(reading)) FROM sensor_metrics;
+          SQL
+
+          # Confirm compressed hypertable chunks and toolkit queries work on the read replica.
+          sleep 5
+          replica_rows="$(kubectl exec -n tsdb-e2e "$REPLICA" -- psql -X -U postgres -d app -tAc \
+            "SELECT count(*) FROM sensor_metrics;")"
+          echo "Replica row count: ${replica_rows}"
+          [ "$replica_rows" -eq 120 ]
+
+          kubectl exec -n tsdb-e2e "$REPLICA" -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 -c \
+            "SELECT approx_percentile(0.95, percentile_agg(reading)) AS replica_p95 FROM sensor_metrics;"
+
+      - name: Verify rolling upgrade from last published GHCR image
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          PREV_IMAGE="${IMAGE_REPO}:pg${{ matrix.pg_major }}-latest"
+
+          if ! docker pull "$PREV_IMAGE" >/dev/null 2>&1; then
+            echo "No previously published image (${PREV_IMAGE}) available yet; skipping upgrade check."
+            exit 0
+          fi
+
+          kind load docker-image "$PREV_IMAGE" --name cnpg-e2e
+
+          kubectl apply -f - <<EOF
+          apiVersion: postgresql.cnpg.io/v1
+          kind: ImageCatalog
+          metadata:
+            name: upgrade-catalog
+            namespace: tsdb-e2e
+          spec:
+            images:
+              - major: ${{ matrix.pg_major }}
+                image: ${PREV_IMAGE}
+          ---
+          apiVersion: postgresql.cnpg.io/v1
+          kind: Cluster
+          metadata:
+            name: tsdb-upgrade
+            namespace: tsdb-e2e
+          spec:
+            instances: 1
+            imageCatalogRef:
+              apiGroup: postgresql.cnpg.io
+              kind: ImageCatalog
+              name: upgrade-catalog
+              major: ${{ matrix.pg_major }}
+            imagePullPolicy: IfNotPresent
+            storage:
+              size: 2Gi
+            postgresql:
+              shared_preload_libraries:
+                - timescaledb
+              parameters:
+                timescaledb.telemetry_level: "off"
+            bootstrap:
+              initdb:
+                database: app
+                owner: app
+                postInitApplicationSQL:
+                  - CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+                  - CREATE EXTENSION IF NOT EXISTS timescaledb_toolkit CASCADE;
+          EOF
+
+          kubectl wait --for=condition=Ready cluster/tsdb-upgrade -n tsdb-e2e --timeout=240s
+
+          kubectl exec -i -n tsdb-e2e tsdb-upgrade-1 -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE upgrade_check (time TIMESTAMPTZ NOT NULL, v DOUBLE PRECISION NOT NULL);
+          SELECT create_hypertable('upgrade_check', by_range('time'));
+          INSERT INTO upgrade_check VALUES (now(), 10.0), (now() - INTERVAL '5 minutes', 20.0);
+          SQL
+
+          # Switch catalog to the newly built image and wait for CNPG to roll the instance.
+          TARGET_IMAGE="local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e"
+          kubectl patch imagecatalog upgrade-catalog -n tsdb-e2e --type=merge \
+            -p "{\"spec\":{\"images\":[{\"major\":${{ matrix.pg_major }},\"image\":\"${TARGET_IMAGE}\"}]}}"
+
+          for i in $(seq 1 60); do
+            cur_img="$(kubectl get pod tsdb-upgrade-1 -n tsdb-e2e -o jsonpath='{.spec.containers[0].image}' 2>/dev/null || true)"
+            if [ "$cur_img" = "$TARGET_IMAGE" ]; then
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "Timed out waiting for pod image to switch to ${TARGET_IMAGE} (current=${cur_img})" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+          kubectl wait --for=condition=Ready cluster/tsdb-upgrade -n tsdb-e2e --timeout=240s
+
+          # Must run -X with ALTER EXTENSION as the first statement in a fresh session.
+          kubectl exec -n tsdb-e2e tsdb-upgrade-1 -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 \
+            -c "ALTER EXTENSION timescaledb UPDATE;"
+          kubectl exec -n tsdb-e2e tsdb-upgrade-1 -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 \
+            -c "ALTER EXTENSION timescaledb_toolkit UPDATE;"
+
+          rows="$(kubectl exec -n tsdb-e2e tsdb-upgrade-1 -- psql -X -U postgres -d app -tAc "SELECT count(*) FROM upgrade_check;")"
+          echo "Post-upgrade row count: ${rows}"
+          [ "$rows" -eq 2 ]
+
+      - name: Dump cluster diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get all,cluster,database,imagecatalog -n tsdb-e2e || true
+          kubectl describe cluster -n tsdb-e2e || true
+          kubectl logs -n cnpg-system deployment/cnpg-controller-manager --tail=100 || true
