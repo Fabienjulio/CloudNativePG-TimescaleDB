@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   build-operand:
-    name: Operand PG ${{ matrix.pg_major }} (${{ matrix.pg_flavor }} / ${{ matrix.arch }})
+    name: Operand PG ${{ matrix.pg_major }} (${{ matrix.os_codename }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -43,42 +43,18 @@ jobs:
       matrix:
         include:
           - pg_major: "17"
-            pg_flavor: "standard"
             os_codename: "bookworm"
             arch: "amd64"
             runner: "ubuntu-latest"
           - pg_major: "17"
-            pg_flavor: "standard"
-            os_codename: "bookworm"
-            arch: "arm64"
-            runner: "ubuntu-24.04-arm"
-          - pg_major: "17"
-            pg_flavor: "minimal"
-            os_codename: "bookworm"
-            arch: "amd64"
-            runner: "ubuntu-latest"
-          - pg_major: "17"
-            pg_flavor: "minimal"
             os_codename: "bookworm"
             arch: "arm64"
             runner: "ubuntu-24.04-arm"
           - pg_major: "18"
-            pg_flavor: "standard"
             os_codename: "trixie"
             arch: "amd64"
             runner: "ubuntu-latest"
           - pg_major: "18"
-            pg_flavor: "standard"
-            os_codename: "trixie"
-            arch: "arm64"
-            runner: "ubuntu-24.04-arm"
-          - pg_major: "18"
-            pg_flavor: "minimal"
-            os_codename: "trixie"
-            arch: "amd64"
-            runner: "ubuntu-latest"
-          - pg_major: "18"
-            pg_flavor: "minimal"
             os_codename: "trixie"
             arch: "arm64"
             runner: "ubuntu-24.04-arm"
@@ -100,13 +76,12 @@ jobs:
           push: false
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
-            PG_FLAVOR=${{ matrix.pg_flavor }}
             OS_CODENAME=${{ matrix.os_codename }}
           tags: local/cnpg-tsdb:test
-          cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-${{ matrix.arch }}
           cache-to: |
             type=local,dest=/tmp/buildx-cache,mode=max
-            type=gha,mode=max,scope=operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.arch }}
+            type=gha,mode=max,scope=operand-pg${{ matrix.pg_major }}-${{ matrix.arch }}
 
       - name: Detect PostgreSQL and extension versions
         id: versions
@@ -148,7 +123,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
-          category: trivy-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.arch }}
+          category: trivy-pg${{ matrix.pg_major }}-${{ matrix.arch }}
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -168,7 +143,6 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
-            PG_FLAVOR=${{ matrix.pg_flavor }}
             OS_CODENAME=${{ matrix.os_codename }}
           outputs: type=image,name=${{ steps.versions.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
@@ -189,13 +163,13 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.os_codename }}-${{ matrix.arch }}
+          name: operand-pg${{ matrix.pg_major }}-${{ matrix.os_codename }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/meta/meta-${{ matrix.arch }}.env
           if-no-files-found: error
           retention-days: 1
 
   publish-operand:
-    name: Publish Multi-Arch PG ${{ matrix.pg_major }} (${{ matrix.pg_flavor }})
+    name: Publish Multi-Arch PG ${{ matrix.pg_major }} (${{ matrix.os_codename }})
     needs: build-operand
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -209,16 +183,8 @@ jobs:
       matrix:
         include:
           - pg_major: "17"
-            pg_flavor: "standard"
-            os_codename: "bookworm"
-          - pg_major: "17"
-            pg_flavor: "minimal"
             os_codename: "bookworm"
           - pg_major: "18"
-            pg_flavor: "standard"
-            os_codename: "trixie"
-          - pg_major: "18"
-            pg_flavor: "minimal"
             os_codename: "trixie"
 
     steps:
@@ -226,7 +192,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/meta
-          pattern: operand-pg${{ matrix.pg_major }}-${{ matrix.pg_flavor }}-${{ matrix.os_codename }}-*
+          pattern: operand-pg${{ matrix.pg_major }}-${{ matrix.os_codename }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -262,28 +228,21 @@ jobs:
           fi
 
           PG_MAJOR="${{ matrix.pg_major }}"
-          FLAVOR="${{ matrix.pg_flavor }}"
           OS="${{ matrix.os_codename }}"
 
-          # CNPG-native SemVer tags (work directly with spec.imageName without ImageCatalog).
-          PRIMARY_TAG="${AMD64_PG}-ts${AMD64_TS}-${FLAVOR}-${OS}"
+          # CNPG-native SemVer tags (work directly with spec.imageName) + legacy pgXX aliases.
+          PRIMARY_TAG="${AMD64_PG}-ts${AMD64_TS}-${OS}"
           TAGS=(
             "${PRIMARY_TAG}"
             "${PRIMARY_TAG}-${BUILD_DATE}"
-            "${AMD64_PG}-${FLAVOR}-${OS}"
-            "${PG_MAJOR}-${FLAVOR}-${OS}"
+            "${AMD64_PG}-${OS}"
+            "${PG_MAJOR}-${OS}"
+            "${AMD64_PG}"
+            "${PG_MAJOR}"
+            "pg${PG_MAJOR}"
+            "pg${PG_MAJOR}-latest"
+            "pg${AMD64_PG}"
           )
-
-          # Default flavor aliases + legacy pgXX tags kept for backwards compatibility.
-          if [ "$FLAVOR" = "standard" ]; then
-            TAGS+=(
-              "${PG_MAJOR}"
-              "${AMD64_PG}"
-              "pg${PG_MAJOR}"
-              "pg${PG_MAJOR}-latest"
-              "pg${AMD64_PG}"
-            )
-          fi
 
           TAG_ARGS=()
           for tag in "${TAGS[@]}"; do
@@ -310,7 +269,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           mkdir -p "${{ runner.temp }}/catalog-entry"
-          cat > "${{ runner.temp }}/catalog-entry/${FLAVOR}-pg${PG_MAJOR}.env" <<EOF
+          cat > "${{ runner.temp }}/catalog-entry/pg${PG_MAJOR}.env" <<EOF
           IMAGE_REF=${IMAGE_REPO}:${PRIMARY_TAG}@${MULTIARCH_DIGEST}
           PG_MAJOR=${PG_MAJOR}
           PG_FULL=${AMD64_PG}
@@ -334,8 +293,8 @@ jobs:
       - name: Upload catalog entry
         uses: actions/upload-artifact@v4
         with:
-          name: catalog-entry-${{ matrix.pg_flavor }}-pg${{ matrix.pg_major }}
-          path: ${{ runner.temp }}/catalog-entry/${{ matrix.pg_flavor }}-pg${{ matrix.pg_major }}.env
+          name: catalog-entry-pg${{ matrix.pg_major }}
+          path: ${{ runner.temp }}/catalog-entry/pg${{ matrix.pg_major }}.env
           if-no-files-found: error
           retention-days: 1
 
@@ -541,8 +500,8 @@ jobs:
             echo "- **Platforms:** \`linux/amd64\`, \`linux/arm64\` (Cosign + SLSA attested)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  generate-catalogs:
-    name: Generate Digest-Pinned ClusterImageCatalogs
+  generate-catalog:
+    name: Generate Digest-Pinned ClusterImageCatalog
     needs: publish-operand
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -557,34 +516,33 @@ jobs:
           pattern: catalog-entry-*
           merge-multiple: true
 
-      - name: Render ClusterImageCatalog YAML manifests
+      - name: Render ClusterImageCatalog YAML manifest
         run: |
           set -euo pipefail
           mkdir -p catalogs
 
-          for flavor in standard minimal; do
-            # shellcheck disable=SC1090
-            source "${{ runner.temp }}/catalog-entries/${flavor}-pg17.env"
-            IMG_17="$IMAGE_REF"
-            PG17_VER="$PG_FULL"
-            TS17_VER="$TS_VER"
-            TK17_VER="$TK_VER"
+          # shellcheck disable=SC1091
+          source "${{ runner.temp }}/catalog-entries/pg17.env"
+          IMG_17="$IMAGE_REF"
+          PG17_VER="$PG_FULL"
+          TS17_VER="$TS_VER"
+          TK17_VER="$TK_VER"
 
-            # shellcheck disable=SC1090
-            source "${{ runner.temp }}/catalog-entries/${flavor}-pg18.env"
-            IMG_18="$IMAGE_REF"
-            PG18_VER="$PG_FULL"
-            TS18_VER="$TS_VER"
-            TK18_VER="$TK_VER"
+          # shellcheck disable=SC1091
+          source "${{ runner.temp }}/catalog-entries/pg18.env"
+          IMG_18="$IMAGE_REF"
+          PG18_VER="$PG_FULL"
+          TS18_VER="$TS_VER"
+          TK18_VER="$TK_VER"
 
-            cat > "catalogs/clusterimagecatalog-${flavor}.yaml" <<EOF
-          # Auto-generated digest-pinned CloudNativePG ClusterImageCatalog (${flavor})
+          cat > catalogs/clusterimagecatalog-timescaledb.yaml <<EOF
+          # Auto-generated digest-pinned CloudNativePG ClusterImageCatalog
           # PG 17: PostgreSQL ${PG17_VER}, TimescaleDB ${TS17_VER}, Toolkit ${TK17_VER}
           # PG 18: PostgreSQL ${PG18_VER}, TimescaleDB ${TS18_VER}, Toolkit ${TK18_VER}
           apiVersion: postgresql.cnpg.io/v1
           kind: ClusterImageCatalog
           metadata:
-            name: timescaledb-${flavor}
+            name: timescaledb
           spec:
             images:
               - major: 17
@@ -592,22 +550,17 @@ jobs:
               - major: 18
                 image: ${IMG_18}
           EOF
-          done
 
           {
-            echo "### Digest-Pinned \`ClusterImageCatalog\` Manifests"
-            for flavor in standard minimal; do
-              echo ""
-              echo "#### \`timescaledb-${flavor}\`"
-              echo '```yaml'
-              cat "catalogs/clusterimagecatalog-${flavor}.yaml"
-              echo '```'
-            done
+            echo "### Digest-Pinned \`ClusterImageCatalog\`"
+            echo '```yaml'
+            cat catalogs/clusterimagecatalog-timescaledb.yaml
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload ClusterImageCatalog manifests
+      - name: Upload ClusterImageCatalog manifest
         uses: actions/upload-artifact@v4
         with:
-          name: cnpg-cluster-image-catalogs
-          path: catalogs/*.yaml
+          name: cnpg-cluster-image-catalog
+          path: catalogs/clusterimagecatalog-timescaledb.yaml
           retention-days: 30

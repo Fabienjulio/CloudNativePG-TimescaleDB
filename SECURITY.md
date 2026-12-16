@@ -32,13 +32,13 @@ Verify the Cosign signature:
 cosign verify \
   --certificate-identity-regexp="^https://github\.com/Fabienjulio/CloudNativePG-TimescaleDB/\.github/workflows/docker-publish\.yml@refs/heads/main$" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-  ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-standard-bookworm
+  ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-bookworm
 ```
 
 Verify the GitHub SLSA build provenance attestation:
 
 ```bash
 gh attestation verify \
-  oci://ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-standard-bookworm \
+  oci://ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-bookworm \
   --repo Fabienjulio/CloudNativePG-TimescaleDB
 ```

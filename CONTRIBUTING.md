@@ -39,6 +39,6 @@ yamllint kubernetes/ .github/workflows/
 
 ## Pull Request Guidelines
 
-- Keep `Dockerfile` changes compatible with both `amd64` and `arm64`, and both `standard` and `minimal` CNPG flavors.
+- Keep `Dockerfile` changes compatible with both `amd64` and `arm64`, and both `operand` and `extension` build targets.
 - Any change affecting extensions, shared libraries, or upgrade retention must pass both the smoke tests and the `kind` + CloudNativePG E2E workflow.
 - Keep comments concise and focused on why a setting or workaround exists rather than restating obvious commands.

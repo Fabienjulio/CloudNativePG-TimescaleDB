@@ -3,10 +3,10 @@
 apiVersion: postgresql.cnpg.io/v1
 kind: ClusterImageCatalog
 metadata:
-  name: timescaledb-standard
+  name: timescaledb
 spec:
   images:
     - major: 17
-      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-standard-bookworm
+      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-bookworm
     - major: 18
-      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:18-standard-trixie
+      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:18-trixie

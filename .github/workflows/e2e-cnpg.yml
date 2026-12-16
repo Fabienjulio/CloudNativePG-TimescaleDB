@@ -51,10 +51,9 @@ jobs:
           push: false
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
-            PG_FLAVOR=standard
             OS_CODENAME=${{ matrix.os_codename }}
           tags: local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e
-          cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-standard-amd64
+          cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-amd64
 
       - name: Create kind cluster
         run: kind create cluster --name cnpg-e2e --wait 120s

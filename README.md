@@ -8,7 +8,7 @@
 [![Signed](https://img.shields.io/badge/signed-Cosign%20%2B%20SLSA-2ea44f)](#supply-chain-verification)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20TSL-blue)](#licensing)
 
-Production-oriented **TimescaleDB (Community Edition / TSL)** and **TimescaleDB Toolkit** container images for [CloudNativePG](https://cloudnative-pg.io/) on Kubernetes — published as both **multi-arch operand images** (`standard` & `minimal`) and **PostgreSQL 18 OCI Image Volume extensions**.
+Production-oriented **TimescaleDB (Community Edition / TSL)** and **TimescaleDB Toolkit** container images for [CloudNativePG](https://cloudnative-pg.io/) on Kubernetes — published as both **multi-arch operand images** and **PostgreSQL 18 OCI Image Volume extensions**.
 
 ## Why This Project?
 
@@ -22,7 +22,7 @@ Production-oriented **TimescaleDB (Community Edition / TSL)** and **TimescaleDB 
 Key design choices:
 
 - **Clean multi-stage builds**: `curl`, `gnupg`, and APT metadata stay in the builder stage and never enter the published runtime image.
-- **Built on CNPG `standard` & `minimal` bases**: Avoids the deprecated `-system-` images and pairs cleanly with the [Barman Cloud Plugin](https://cloudnative-pg.io/plugin-barman-cloud/).
+- **Built on CNPG `standard` bases**: Avoids the deprecated `-system-` images and pairs cleanly with the [Barman Cloud Plugin](https://cloudnative-pg.io/plugin-barman-cloud/). (Need a `minimal` base on PG 18? Use the OCI Image Volume extension directly with `ghcr.io/cloudnative-pg/postgresql:18-minimal-trixie`.)
 - **Upgrade-safe by default**: Keeps `.so` and `.sql` files from the previous 3 releases (`KEEP_PREV_VERSIONS=3`) for **both** `timescaledb` and `timescaledb_toolkit` so CNPG rolling updates restart cleanly before `ALTER EXTENSION ... UPDATE` runs.
 - **Verified in real Kubernetes**: CI smoke-tests TSL compression, continuous aggregates, retention policies, Toolkit hyperfunctions, shared-library linkage (`ldd`), and runs E2E replication + rolling-upgrade checks against the real CloudNativePG operator in `kind`.
 - **Signed & attested**: Multi-arch manifests are signed with keyless Sigstore Cosign, attested with SLSA build provenance, and scanned with Trivy.
@@ -37,15 +37,13 @@ All images are published to GitHub Container Registry for **`linux/amd64`** and 
 
 Use these on **any Kubernetes version** (PostgreSQL 17 and 18).
 
-| PostgreSQL | Flavor | Base Image | CNPG-Native Tags |
-| :--- | :--- | :--- | :--- |
-| 17 | `standard` | `ghcr.io/cloudnative-pg/postgresql:17-standard-bookworm` | `17`, `17.<minor>`, `17-standard-bookworm`, `17.<minor>-ts<ver>-standard-bookworm` |
-| 17 | `minimal` | `ghcr.io/cloudnative-pg/postgresql:17-minimal-bookworm` | `17-minimal-bookworm`, `17.<minor>-minimal-bookworm`, `17.<minor>-ts<ver>-minimal-bookworm` |
-| 18 | `standard` | `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie` | `18`, `18.<minor>`, `18-standard-trixie`, `18.<minor>-ts<ver>-standard-trixie` |
-| 18 | `minimal` | `ghcr.io/cloudnative-pg/postgresql:18-minimal-trixie` | `18-minimal-trixie`, `18.<minor>-minimal-trixie`, `18.<minor>-ts<ver>-minimal-trixie` |
+| PostgreSQL | Base Image | CNPG-Native Tags |
+| :--- | :--- | :--- |
+| 17 | `ghcr.io/cloudnative-pg/postgresql:17-standard-bookworm` | `17`, `17.<minor>`, `17-bookworm`, `17.<minor>-bookworm`, `17.<minor>-ts<ver>-bookworm` |
+| 18 | `ghcr.io/cloudnative-pg/postgresql:18-standard-trixie` | `18`, `18.<minor>`, `18-trixie`, `18.<minor>-trixie`, `18.<minor>-ts<ver>-trixie` |
 
-- **Backwards-compatible aliases**: `pg17`, `pg17-latest`, `pg17.<minor>`, `pg18`, `pg18-latest`, `pg18.<minor>` continue to track the `standard` flavor.
-- **Digest-pinned catalogs**: Every release workflow run generates ready-to-apply `ClusterImageCatalog` YAML manifests pinned to `@sha256:...` digests (available under the workflow run's `cnpg-cluster-image-catalogs` artifact and job summary).
+- **Backwards-compatible aliases**: `pg17`, `pg17-latest`, `pg17.<minor>`, `pg18`, `pg18-latest`, `pg18.<minor>`.
+- **Digest-pinned catalog**: Every release workflow run generates a ready-to-apply `ClusterImageCatalog` YAML manifest pinned to `@sha256:...` digests (available under the workflow run's `cnpg-cluster-image-catalog` artifact and job summary).
 
 ### 2. OCI Image Volume Extensions (`ghcr.io/fabienjulio/cloudnativepg-timescaledb-ext`)
 
@@ -69,13 +67,13 @@ Because tags start with the PostgreSQL major version, you can reference them eit
 apiVersion: postgresql.cnpg.io/v1
 kind: ClusterImageCatalog
 metadata:
-  name: timescaledb-standard
+  name: timescaledb
 spec:
   images:
     - major: 17
-      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-standard-bookworm
+      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-bookworm
     - major: 18
-      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:18-standard-trixie
+      image: ghcr.io/fabienjulio/cloudnativepg-timescaledb:18-trixie
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -88,7 +86,7 @@ spec:
   imageCatalogRef:
     apiGroup: postgresql.cnpg.io
     kind: ClusterImageCatalog
-    name: timescaledb-standard
+    name: timescaledb
     major: 17
 
   resources:
@@ -209,14 +207,14 @@ Verify the keyless Cosign signature on any published tag or digest:
 cosign verify \
   --certificate-identity-regexp="^https://github\.com/Fabienjulio/CloudNativePG-TimescaleDB/\.github/workflows/docker-publish\.yml@refs/heads/main$" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-  ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-standard-bookworm
+  ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-bookworm
 ```
 
 Verify the GitHub SLSA build provenance attestation:
 
 ```bash
 gh attestation verify \
-  oci://ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-standard-bookworm \
+  oci://ghcr.io/fabienjulio/cloudnativepg-timescaledb:17-bookworm \
   --repo Fabienjulio/CloudNativePG-TimescaleDB
 ```
 
@@ -253,7 +251,7 @@ docker build \
 | Build Argument | Default | Description |
 | :--- | :--- | :--- |
 | `PG_MAJOR` | `17` | PostgreSQL major version (`17`, `18`) |
-| `PG_FLAVOR` | `standard` | CNPG base flavor (`standard`, `minimal`) |
+| `PG_FLAVOR` | `standard` | Optional CNPG base flavor override for local builds (`standard`, `minimal`) |
 | `OS_CODENAME` | `bookworm` | Debian codename matching the CNPG base (`bookworm`, `trixie`) |
 | `TS_VERSION` | *(latest)* | Pin a specific `timescaledb-2-postgresql-<major>` Debian package version |
 | `TS_TOOLKIT_VERSION` | *(latest)* | Pin a specific `timescaledb-toolkit-postgresql-<major>` Debian package version |
