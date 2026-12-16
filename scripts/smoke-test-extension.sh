@@ -31,36 +31,50 @@ for required in lib share/extension licenses/NOTICE; do
 done
 
 echo "Testing mounted extension against unmodified ${BASE_IMAGE}..."
-docker run --rm \
+docker run --rm -i \
   -v "${tmpdir}:/extensions/timescaledb:ro" \
   -e "PG_MAJOR=${PG_MAJOR}" \
-  "$BASE_IMAGE" sh -eu -c '
-  export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+  "$BASE_IMAGE" sh -eu <<'SCRIPT'
+export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
 
-  missing=0
-  for so in /extensions/timescaledb/lib/timescaledb*.so; do
-    [ -e "$so" ] || continue
-    if ldd "$so" | grep -q "not found"; then
-      echo "Missing runtime dependency in ${so}:" >&2
-      ldd "$so" >&2
-      missing=1
-    fi
-  done
-  [ "$missing" -eq 0 ]
+missing=0
+for so in /extensions/timescaledb/lib/timescaledb*.so; do
+  [ -e "$so" ] || continue
+  if ldd "$so" | grep -q "not found"; then
+    echo "Missing runtime dependency in ${so}:" >&2
+    ldd "$so" >&2
+    missing=1
+  fi
+done
+[ "$missing" -eq 0 ]
 
-  mkdir -p /tmp/pgdata /tmp/pgrun
-  initdb -D /tmp/pgdata -U postgres --no-instructions >/dev/null
+mkdir -p /tmp/pgdata /tmp/pgrun
+initdb -D /tmp/pgdata -U postgres --no-instructions >/dev/null
 
-  # Match the exact GUCs CNPG injects when mounting an Image Volume extension.
-  pg_ctl -D /tmp/pgdata \
-    -o "-c shared_preload_libraries=timescaledb -c dynamic_library_path=/extensions/timescaledb/lib:\$libdir -c extension_control_path=/extensions/timescaledb/share:\$system -c timescaledb.telemetry_level=off -c max_locks_per_transaction=128 -c listen_addresses= -c unix_socket_directories=/tmp/pgrun" \
-    -w start
+# Match the exact GUCs CNPG writes to postgresql.conf when mounting an Image Volume.
+cat >> /tmp/pgdata/postgresql.conf <<'CONF'
+shared_preload_libraries = 'timescaledb'
+dynamic_library_path = '/extensions/timescaledb/lib:$libdir'
+extension_control_path = '/extensions/timescaledb/share:$system'
+timescaledb.telemetry_level = 'off'
+max_locks_per_transaction = 128
+listen_addresses = ''
+unix_socket_directories = '/tmp/pgrun'
+CONF
 
-  trap "pg_ctl -D /tmp/pgdata -m fast -w stop >/dev/null 2>&1 || true" EXIT
+pg_ctl -D /tmp/pgdata -w start
+trap 'pg_ctl -D /tmp/pgdata -m fast -w stop >/dev/null 2>&1 || true' EXIT
 
-  psql -X -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 <<'\''SQL'\''
+psql -X -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE EXTENSION timescaledb CASCADE;
 CREATE EXTENSION timescaledb_toolkit CASCADE;
+
+DO $$
+BEGIN
+  IF current_setting('timescaledb.license') <> 'timescale' THEN
+    RAISE EXCEPTION 'Expected timescaledb.license=timescale, got %', current_setting('timescaledb.license');
+  END IF;
+END $$;
 
 CREATE TABLE ext_smoke (
   time TIMESTAMPTZ NOT NULL,
@@ -81,6 +95,6 @@ SELECT compress_chunk(c) FROM show_chunks('ext_smoke') AS c;
 
 SELECT approx_percentile(0.95, percentile_agg(val)) AS p95 FROM ext_smoke;
 SQL
-'
+SCRIPT
 
 echo "Image Volume extension smoke test passed."

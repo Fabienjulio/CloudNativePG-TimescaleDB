@@ -10,45 +10,51 @@ PG_MAJOR="${2:?Usage: $0 <image> <pg_major>}"
 echo "Verifying operand image: ${IMAGE} (PG ${PG_MAJOR})"
 
 # Check runtime UID, shared library linkage, and retained previous versions.
-docker run --rm -e "PG_MAJOR=${PG_MAJOR}" "$IMAGE" sh -eu -c '
-  uid="$(id -u)"
-  if [ "$uid" -ne 26 ]; then
-    echo "Expected UID 26 (CNPG postgres user), got ${uid}" >&2
-    exit 1
+docker run --rm -i -e "PG_MAJOR=${PG_MAJOR}" "$IMAGE" sh -eu <<'SCRIPT'
+uid="$(id -u)"
+if [ "$uid" -ne 26 ]; then
+  echo "Expected UID 26 (CNPG postgres user), got ${uid}" >&2
+  exit 1
+fi
+
+libdir="/usr/lib/postgresql/${PG_MAJOR}/lib"
+missing=0
+for so in "${libdir}"/timescaledb*.so; do
+  [ -e "$so" ] || continue
+  if ldd "$so" | grep -q "not found"; then
+    echo "Missing shared library dependency in ${so}:" >&2
+    ldd "$so" >&2
+    missing=1
   fi
+done
+[ "$missing" -eq 0 ]
 
-  libdir="/usr/lib/postgresql/${PG_MAJOR}/lib"
-  missing=0
-  for so in "${libdir}"/timescaledb*.so; do
-    [ -e "$so" ] || continue
-    if ldd "$so" | grep -q "not found"; then
-      echo "Missing shared library dependency in ${so}:" >&2
-      ldd "$so" >&2
-      missing=1
-    fi
-  done
-  [ "$missing" -eq 0 ]
-
-  ts_so_count=$(ls -1 "${libdir}"/timescaledb-[0-9]*.so 2>/dev/null | wc -l)
-  tk_so_count=$(ls -1 "${libdir}"/timescaledb_toolkit-*.so 2>/dev/null | wc -l)
-  echo "Retained .so files: timescaledb=${ts_so_count}, timescaledb_toolkit=${tk_so_count}"
-  [ "$ts_so_count" -ge 1 ]
-  [ "$tk_so_count" -ge 1 ]
-'
+ts_so_count=$(ls -1 "${libdir}"/timescaledb-[0-9]*.so 2>/dev/null | wc -l)
+tk_so_count=$(ls -1 "${libdir}"/timescaledb_toolkit-*.so 2>/dev/null | wc -l)
+echo "Retained .so files: timescaledb=${ts_so_count}, timescaledb_toolkit=${tk_so_count}"
+[ "$ts_so_count" -ge 1 ]
+[ "$tk_so_count" -ge 1 ]
+SCRIPT
 
 # Boot an ephemeral PostgreSQL instance and verify TSL + Toolkit features.
-docker run --rm -e "PG_MAJOR=${PG_MAJOR}" "$IMAGE" sh -eu -c '
-  export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
-  mkdir -p /tmp/pgdata /tmp/pgrun
+docker run --rm -i -e "PG_MAJOR=${PG_MAJOR}" "$IMAGE" sh -eu <<'SCRIPT'
+export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+mkdir -p /tmp/pgdata /tmp/pgrun
 
-  initdb -D /tmp/pgdata -U postgres --no-instructions >/dev/null
-  pg_ctl -D /tmp/pgdata \
-    -o "-c shared_preload_libraries=timescaledb -c timescaledb.telemetry_level=off -c max_locks_per_transaction=128 -c listen_addresses= -c unix_socket_directories=/tmp/pgrun" \
-    -w start
+initdb -D /tmp/pgdata -U postgres --no-instructions >/dev/null
 
-  trap "pg_ctl -D /tmp/pgdata -m fast -w stop >/dev/null 2>&1 || true" EXIT
+cat >> /tmp/pgdata/postgresql.conf <<'CONF'
+shared_preload_libraries = 'timescaledb'
+timescaledb.telemetry_level = 'off'
+max_locks_per_transaction = 128
+listen_addresses = ''
+unix_socket_directories = '/tmp/pgrun'
+CONF
 
-  psql -X -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 <<'\''SQL'\''
+pg_ctl -D /tmp/pgdata -w start
+trap 'pg_ctl -D /tmp/pgdata -m fast -w stop >/dev/null 2>&1 || true' EXIT
+
+psql -X -h /tmp/pgrun -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE EXTENSION timescaledb CASCADE;
 CREATE EXTENSION timescaledb_toolkit CASCADE;
 
@@ -99,6 +105,6 @@ FROM pg_extension
 WHERE extname IN ('timescaledb', 'timescaledb_toolkit')
 ORDER BY extname;
 SQL
-'
+SCRIPT
 
 echo "Operand smoke test passed."
