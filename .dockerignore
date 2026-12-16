@@ -3,6 +3,9 @@
 .gitignore
 .dockerignore
 kubernetes/
+scripts/
 *.md
 *.sh
 *.log
+LICENSE
+renovate.json
