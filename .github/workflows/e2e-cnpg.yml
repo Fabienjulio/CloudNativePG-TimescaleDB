@@ -52,19 +52,21 @@ jobs:
           build-args: |
             PG_MAJOR=${{ matrix.pg_major }}
             OS_CODENAME=${{ matrix.os_codename }}
-          tags: local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e
+          tags: cnpg.local/tsdb:${{ matrix.pg_major }}.99-e2e
           cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-amd64
 
       - name: Create kind cluster
         run: kind create cluster --name cnpg-e2e --wait 120s
 
       - name: Load built image into kind
-        run: kind load docker-image local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e --name cnpg-e2e
+        run: kind load docker-image cnpg.local/tsdb:${{ matrix.pg_major }}.99-e2e --name cnpg-e2e
 
       - name: Install latest stable CloudNativePG operator
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          CNPG_TAG="$(curl -fsSL https://api.github.com/repos/cloudnative-pg/cloudnative-pg/releases/latest | jq -r '.tag_name')"
+          CNPG_TAG="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/cloudnative-pg/cloudnative-pg/releases/latest | jq -r '.tag_name')"
           CNPG_VER="${CNPG_TAG#v}"
           CNPG_MINOR="${CNPG_VER%.*}"
           echo "Installing CloudNativePG ${CNPG_TAG}..."
@@ -88,7 +90,7 @@ jobs:
             namespace: tsdb-e2e
           spec:
             instances: 2
-            imageName: local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e
+            imageName: cnpg.local/tsdb:${{ matrix.pg_major }}.99-e2e
             imagePullPolicy: IfNotPresent
             storage:
               size: 2Gi
@@ -252,7 +254,7 @@ jobs:
           SQL
 
           # Switch catalog to the newly built image and wait for CNPG to roll the instance.
-          TARGET_IMAGE="local/cnpg-tsdb:${{ matrix.pg_major }}.99-e2e"
+          TARGET_IMAGE="cnpg.local/tsdb:${{ matrix.pg_major }}.99-e2e"
           kubectl patch imagecatalog upgrade-catalog -n tsdb-e2e --type=merge \
             -p "{\"spec\":{\"images\":[{\"major\":${{ matrix.pg_major }},\"image\":\"${TARGET_IMAGE}\"}]}}"
 
@@ -284,5 +286,8 @@ jobs:
         if: failure()
         run: |
           kubectl get all,cluster,database,imagecatalog -n tsdb-e2e || true
+          kubectl get events -n tsdb-e2e --sort-by=.lastTimestamp || true
+          kubectl describe pod -n tsdb-e2e || true
           kubectl describe cluster -n tsdb-e2e || true
+          docker exec cnpg-e2e-control-plane crictl images || true
           kubectl logs -n cnpg-system deployment/cnpg-controller-manager --tail=100 || true
