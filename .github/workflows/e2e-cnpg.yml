@@ -195,12 +195,12 @@ jobs:
           IMAGE_REPO="$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           PREV_IMAGE="${IMAGE_REPO}:pg${{ matrix.pg_major }}-latest"
 
-          if ! docker pull "$PREV_IMAGE" >/dev/null 2>&1; then
+          # Check registry availability without docker-save/kind-load (kind fails importing
+          # partial multi-arch OCI indexes from the containerd store; kubelet pulls directly).
+          if ! docker manifest inspect "$PREV_IMAGE" >/dev/null 2>&1; then
             echo "No previously published image (${PREV_IMAGE}) available yet; skipping upgrade check."
             exit 0
           fi
-
-          kind load docker-image "$PREV_IMAGE" --name cnpg-e2e
 
           kubectl apply -f - <<EOF
           apiVersion: postgresql.cnpg.io/v1
