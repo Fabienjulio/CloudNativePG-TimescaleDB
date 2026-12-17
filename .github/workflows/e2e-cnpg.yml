@@ -53,6 +53,9 @@ jobs:
             PG_MAJOR=${{ matrix.pg_major }}
             OS_CODENAME=${{ matrix.os_codename }}
           tags: cnpg.local/tsdb:${{ matrix.pg_major }}.99-e2e
+          # Unique label ensures a distinct image ID from the published GHCR image so
+          # Kubelet 1.35+ credential-verification records (KEP-2535) don't collide on kind.
+          labels: e2e.build.run=${{ github.run_id }}
           cache-from: type=gha,scope=operand-pg${{ matrix.pg_major }}-amd64
 
       - name: Create kind cluster
