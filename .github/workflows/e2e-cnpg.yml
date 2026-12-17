@@ -145,7 +145,11 @@ jobs:
             sleep 3
           done
 
+          # Run as the database owner role 'app': TimescaleDB blocks registering background
+          # jobs as superuser 'postgres' inside a database owned by a non-superuser role.
           kubectl exec -i -n tsdb-e2e "$PRIMARY" -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 <<'SQL'
+          SET ROLE app;
+
           CREATE TABLE sensor_metrics (
             time TIMESTAMPTZ NOT NULL,
             sensor_id TEXT NOT NULL,
@@ -241,6 +245,7 @@ jobs:
           kubectl wait --for=condition=Ready cluster/tsdb-upgrade -n tsdb-e2e --timeout=240s
 
           kubectl exec -i -n tsdb-e2e tsdb-upgrade-1 -- psql -X -U postgres -d app -v ON_ERROR_STOP=1 <<'SQL'
+          SET ROLE app;
           CREATE TABLE upgrade_check (time TIMESTAMPTZ NOT NULL, v DOUBLE PRECISION NOT NULL);
           SELECT create_hypertable('upgrade_check', by_range('time'));
           INSERT INTO upgrade_check VALUES (now(), 10.0), (now() - INTERVAL '5 minutes', 20.0);
@@ -262,6 +267,7 @@ jobs:
             fi
             sleep 3
           done
+          kubectl wait --for=condition=Ready pod/tsdb-upgrade-1 -n tsdb-e2e --timeout=240s
           kubectl wait --for=condition=Ready cluster/tsdb-upgrade -n tsdb-e2e --timeout=240s
 
           # Must run -X with ALTER EXTENSION as the first statement in a fresh session.
